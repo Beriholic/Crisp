@@ -122,6 +122,19 @@ class DisplayManager: ObservableObject {
         // Keep the physical-disconnect list honest: drop any record whose display came back
         // online (re-plugged, or macOS re-enabled it).
         PhysicalDisplayToggleService.shared.reconcile()
+
+        // Safety net: if a disconnected display is the only way to get a viewable screen
+        // back (built-in preferred, then most recent external), reconnect it — but only
+        // once the zero-display state persists (safetyTick debounces transient blips).
+        // Skipped entirely when nothing is disconnected. Fires on unplug, wake, and launch;
+        // the short delay lets WindowServer settle after the change that triggered this
+        // refresh.
+        if !PhysicalDisplayToggleService.shared.disconnected.isEmpty {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                PhysicalDisplayToggleService.shared.safetyTick()
+            }
+        }
     }
 
     /// Auto-enables HiDPI plist override for external 2K+ displays that don't have it yet.

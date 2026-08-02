@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import ColorSync
+import IOKit.pwr_mgt
 
 /// Disconnects / reconnects REAL (physical) displays on the fly, the way BetterDisplay's
 /// "Disconnect Display" works. This is fundamentally different from VirtualDisplayService:
@@ -30,7 +31,31 @@ final class PhysicalDisplayToggleService: ObservableObject {
         var name: String
         var width: Int
         var height: Int
+        /// True for the laptop's own screen — it gets auto-reconnected when no other
+        /// physical display is active, so the machine can never stay blacked out.
+        let isBuiltin: Bool
         var id: String { uuid }
+
+        init(uuid: String, displayID: CGDirectDisplayID, name: String, width: Int, height: Int, isBuiltin: Bool) {
+            self.uuid = uuid
+            self.displayID = displayID
+            self.name = name
+            self.width = width
+            self.height = height
+            self.isBuiltin = isBuiltin
+        }
+
+        // Records persisted before isBuiltin existed decode as external (false);
+        // autoReconnectIfAlone also re-checks CGDisplayIsBuiltin to cover them.
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            uuid = try c.decode(String.self, forKey: .uuid)
+            displayID = try c.decode(CGDirectDisplayID.self, forKey: .displayID)
+            name = try c.decode(String.self, forKey: .name)
+            width = try c.decode(Int.self, forKey: .width)
+            height = try c.decode(Int.self, forKey: .height)
+            isBuiltin = try c.decodeIfPresent(Bool.self, forKey: .isBuiltin) ?? false
+        }
     }
 
     enum ToggleError: Error, Sendable, CustomStringConvertible {
@@ -96,16 +121,29 @@ final class PhysicalDisplayToggleService: ObservableObject {
         return Array(ids.prefix(Int(count)))
     }
 
-    /// Count of active displays that are real physical screens, excluding virtual
-    /// displays managed by VirtualDisplayService (a virtual display is active in
-    /// CGGetActiveDisplayList but is not a viewable screen).
+    /// Count of active displays that are real viewable screens, excluding:
+    /// - virtual displays managed by VirtualDisplayService (active in
+    ///   CGGetActiveDisplayList but not a viewable screen)
+    /// - the WindowServer's headless placeholder display, which macOS creates when the
+    ///   last real display is removed. It keeps a framebuffer active so the window server
+    ///   never sits at zero displays, but it is not viewable.
     private func physicalActiveDisplayCount() -> Int {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return 0 }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return 0 }
         let virtual = VirtualDisplayService.shared
-        return ids.prefix(Int(count)).filter { !virtual.isVirtualDisplay($0) }.count
+        return ids.prefix(Int(count)).filter {
+            !virtual.isVirtualDisplay($0) && !isPlaceholderDisplay($0)
+        }.count
+    }
+
+    /// True for the WindowServer's headless placeholder — macOS creates it when the last
+    /// real display is removed so the window server always has an active framebuffer.
+    /// Fingerprint (observed on macOS 26): vendor "unkn" (0x756E6B6E), model "virt"
+    /// (0x76697274), empty name. It is active but not viewable.
+    private func isPlaceholderDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayVendorNumber(displayID) == 0x756E6B6E && CGDisplayModelNumber(displayID) == 0x76697274
     }
 
     private func uuid(for displayID: CGDirectDisplayID) -> String {
@@ -132,7 +170,8 @@ final class PhysicalDisplayToggleService: ObservableObject {
             displayID: displayID,
             name: display.name,
             width: display.pixelWidth,
-            height: display.pixelHeight
+            height: display.pixelHeight,
+            isBuiltin: display.isBuiltin
         )
 
         let result = await setEnabled(false, displayID: displayID)
@@ -140,6 +179,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
             disconnected.removeAll { $0.uuid == snapshot.uuid }
             disconnected.append(snapshot)
             saveDesired()
+            syncSafetyNet()
         }
         return result
     }
@@ -147,16 +187,24 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// Reconnects a previously disconnected display and drops it from the disconnected set.
     @discardableResult
     func reconnect(uuid: String) async -> Result<Void, ToggleError> {
+        await reconnect(uuid: uuid, preferredID: nil)
+    }
+
+    /// `preferredID` lets the safety net supply a fresher ID than UUID re-resolution would
+    /// find — covering the case where a stale record's ID was reassigned and the UUID lookup
+    /// on the disabled display fails.
+    private func reconnect(uuid: String, preferredID: CGDirectDisplayID?) async -> Result<Void, ToggleError> {
         guard isSupported else { return .failure(.unsupportedPlatform) }
         guard let record = disconnected.first(where: { $0.uuid == uuid }) else {
             return .failure(.displayNotFound)
         }
         // The CGDirectDisplayID can be reassigned; re-resolve by UUID against the full list.
-        let targetID = resolveCurrentID(for: record) ?? record.displayID
+        let targetID = preferredID ?? (resolveCurrentID(for: record) ?? record.displayID)
         let result = await setEnabled(true, displayID: targetID)
         if case .success = result {
             disconnected.removeAll { $0.uuid == uuid }
             saveDesired()
+            syncSafetyNet()
         }
         return result
     }
@@ -171,7 +219,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// `.permanently` is the flag the proven implementations (Lunar BlackOut, screen_tune,
     /// BetterDisplay) use — it commits the change so the disconnect actually takes effect.
     private func setEnabled(_ enabled: Bool, displayID: CGDirectDisplayID) async -> Result<Void, ToggleError> {
-        await CGHelpers.runWithTimeout(seconds: 10, fallback: .failure(.configurationFailed(.failure))) {
+        let result: Result<Void, ToggleError> = await CGHelpers.runWithTimeout(seconds: 10, fallback: .failure(.configurationFailed(.failure))) {
             var config: CGDisplayConfigRef?
             guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
                 return .failure(.configurationFailed(.failure))
@@ -188,6 +236,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
             }
             return .success(())
         }
+        return result
     }
 
     // MARK: - Reconcile / Wake restore
@@ -195,6 +244,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// Drops records for displays that are back online (e.g. physically re-plugged, or macOS
     /// re-enabled them). Called from DisplayManager.refreshDisplays so the UI stays honest.
     func reconcile() {
+        syncSafetyNet()
         guard !disconnected.isEmpty else { return }
         var onlineCount: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &onlineCount)
@@ -204,7 +254,118 @@ final class PhysicalDisplayToggleService: ObservableObject {
 
         let before = disconnected.count
         disconnected.removeAll { onlineUUIDs.contains($0.uuid) }
-        if disconnected.count != before { saveDesired() }
+        if disconnected.count != before {
+            saveDesired()
+        }
+    }
+
+    /// Safety net: when no real display is active (external unplugged or turned off) and we
+    /// hold disconnected records, bring one back so the machine is never left with no
+    /// viewable screen. Priority: the built-in first (it is always physically present), then
+    /// the most recently disconnected external — the case that matters on Macs without a
+    /// built-in panel (mini/Studio). Called from DisplayManager.refreshDisplays (display
+    /// add/remove, wake, launch) and from the safety poll (safetyTick) — whichever observes
+    /// the zero-display state first. Virtual displays and the WindowServer placeholder
+    /// don't count as viewable, matching wouldLeaveNoActiveDisplay.
+    func autoReconnectIfAlone() async {
+        guard isSupported, !safetyReconnectInFlight else { return }
+        guard physicalActiveDisplayCount() == 0 else { return }
+        safetyReconnectInFlight = true
+        defer { safetyReconnectInFlight = false }
+
+        // Built-in records first; the CGDisplayIsBuiltin re-check also covers
+        // pre-upgrade records that lack isBuiltin.
+        for record in disconnected where record.isBuiltin || CGDisplayIsBuiltin(record.displayID) != 0 {
+            if await tryReconnect(record) { return }
+        }
+        // Remaining externals, most recently disconnected first (append order).
+        for record in disconnected.reversed() where !(record.isBuiltin || CGDisplayIsBuiltin(record.displayID) != 0) {
+            if await tryReconnect(record) { return }
+        }
+    }
+
+    /// Attempts to reconnect one record. Returns true on success (the record was
+    /// removed by reconnect).
+    private func tryReconnect(_ record: DisconnectedDisplay) async -> Bool {
+        // Disabled displays keep their ID while physically connected, so the record's
+        // ID works; the UUID re-resolution covers reassigned IDs.
+        let targetID = resolveCurrentID(for: record) ?? record.displayID
+        let result = await reconnect(uuid: record.uuid, preferredID: targetID)
+        if case .failure = result { return false }
+        return true
+    }
+
+    // MARK: - Safety poll + sleep assertion
+
+    private var safetyTimer: Timer?
+    /// Guards against overlapping reconnect transactions (poll tick + reconfig fast path).
+    private var safetyReconnectInFlight = false
+    private var noDisplaySleepAssertion: IOPMAssertionID = 0
+
+    /// Starts/stops the safety poll and refreshes the idle-sleep assertion. Called whenever
+    /// the disconnected set changes (disconnect, reconnect, reconcile, launch). The poll
+    /// runs while any disconnected record exists.
+    private func syncSafetyNet() {
+        if !disconnected.isEmpty {
+            if safetyTimer == nil {
+                // .common mode so the poll keeps ticking during menu tracking.
+                let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.safetyTick() }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                safetyTimer = timer
+            }
+            safetyTick()
+        } else {
+            safetyTimer?.invalidate()
+            safetyTimer = nil
+            zeroDisplaySince = nil
+            releaseNoDisplaySleepAssertion()
+        }
+    }
+
+    /// Debounce for the zero-display observation: the state must persist ~1.5s before we
+    /// reconnect, so a transient blip (unplugging the last cable to move it, a dock
+    /// handshake) doesn't pop a deliberately disconnected display back on.
+    private var zeroDisplaySince: Date?
+
+    /// Checks the zero-real-display condition and reconnects a disconnected display once it
+    /// has persisted past the debounce. Called from DisplayManager.refreshDisplays (the
+    /// reconfig fast path) and by the safety poll — whichever observes the state first;
+    /// the debounce keeps them from double-firing.
+    func safetyTick() {
+        guard !disconnected.isEmpty else { return }
+        if physicalActiveDisplayCount() == 0 {
+            if zeroDisplaySince == nil {
+                zeroDisplaySince = Date()
+                return
+            }
+            guard Date().timeIntervalSince(zeroDisplaySince!) >= 1.5 else { return }
+            // While we're in the no-display limbo, don't let macOS drop into idle sleep
+            // before the reconnect lands (the poll retries every 2s on failure).
+            takeNoDisplaySleepAssertion()
+            Task { await autoReconnectIfAlone() }
+        } else {
+            zeroDisplaySince = nil
+            releaseNoDisplaySleepAssertion()
+        }
+    }
+
+    private func takeNoDisplaySleepAssertion() {
+        guard noDisplaySleepAssertion == 0 else { return }
+        let name = "Crisp: no display active, built-in reconnect pending" as CFString
+        guard IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            name,
+            &noDisplaySleepAssertion
+        ) == kIOReturnSuccess else { return }
+    }
+
+    private func releaseNoDisplaySleepAssertion() {
+        guard noDisplaySleepAssertion != 0 else { return }
+        IOPMAssertionRelease(noDisplaySleepAssertion)
+        noDisplaySleepAssertion = 0
     }
 
     /// Re-applies disconnect for displays macOS re-enabled after wake-from-sleep. Called from
@@ -242,5 +403,8 @@ final class PhysicalDisplayToggleService: ObservableObject {
         // black out a screen on its own. The loaded list only populates the "Disconnected"
         // UI so the user can reconnect (or ignore) at their choice. Only the sleep/wake path
         // re-applies disconnect, via reapplyOnWake().
+        // But if the built-in was left disconnected and no other display is active, the
+        // safety net brings it right back.
+        syncSafetyNet()
     }
 }
